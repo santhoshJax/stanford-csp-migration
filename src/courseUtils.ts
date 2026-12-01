@@ -123,13 +123,57 @@ export function normaliseRosterEmail(v: string | undefined | null): string | nul
 
 // ── Closed_DTS ────────────────────────────────────────────────────────────────
 
+/**
+ * Course.Closed_DTS → CourseOffering.Registration_Close_Date__c (DateTime).
+ *
+ * Mapping sheet: parse the concatenated YYYYMMDDHHMMSS string (strip a
+ * trailing ".0"), e.g. "20081025090000.0" → 2008-10-25 09:00:00. Non-numeric
+ * values ("False"), all-zero placeholders and impossible dates → null.
+ *
+ * 4D times are Stanford local time, so the value is read as
+ * America/Los_Angeles (daylight saving aware) and returned as a UTC ISO
+ * string, e.g. "20241001190000" → "2024-10-02T02:00:00.000Z" (7:00 PM PDT).
+ */
 export function parseClosedDTS(v: unknown): string | null {
-  if (v === null || v === undefined || v === "" || v === "0" || v === 0)
+  if (v === null || v === undefined) return null;
+  let s = typeof v === "number" ? Math.round(v).toString() : String(v).trim();
+  if (/e\+/i.test(s)) s = Math.round(parseFloat(s)).toString();
+  s = s.replace(/\.0+$/, "");
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$/.exec(s);
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = m.slice(1).map(Number);
+  if (y < 1900 || mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59)
     return null;
-  if (typeof v === "number") return Math.round(v).toString();
-  const s = String(v).trim();
-  if (/e\+/i.test(s)) return Math.round(parseFloat(s)).toString();
-  return s === "0" ? null : s;
+  const utc = pacificToUtc(y, mo, d, h, mi, se);
+  if (utc === null) return null;
+  return new Date(utc).toISOString();
+}
+
+/** Wall-clock time in America/Los_Angeles → UTC epoch ms (DST aware). */
+function pacificToUtc(
+  y: number, mo: number, d: number, h: number, mi: number, se: number,
+): number | null {
+  const asUtc = Date.UTC(y, mo - 1, d, h, mi, se);
+  // Reject roll-overs such as 31 February.
+  const check = new Date(asUtc);
+  if (check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d) return null;
+  const fmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Los_Angeles",
+    hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  });
+  const offsetAt = (ms: number): number => {
+    const p = Object.fromEntries(
+      fmt.formatToParts(new Date(ms)).map((x) => [x.type, x.value]),
+    );
+    const wall = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
+    return wall - ms; // negative: Pacific is behind UTC
+  };
+  // Two passes settle the offset correctly around DST changes.
+  let guess = asUtc - offsetAt(asUtc);
+  guess = asUtc - offsetAt(guess);
+  return guess;
 }
 
 // ── Format ────────────────────────────────────────────────────────────────────
