@@ -64,3 +64,34 @@ describe("Transcript Request — Student__c / Contact__c", () => {
     expect(sfRecords[1].Student__c).toBe("NOMATCH1");
   });
 });
+
+describe("Transcript Request — email masking", () => {
+  const row = {
+    raw: {
+      Transcript_Format: "Electronic",
+      Email_Address: "student@example.com",
+      Entry_1: "recipient@example.org",
+      Entry_2: "123 Main St",
+    },
+    parentId: "50",
+    studentId: "12345",
+    requestDate: "2025-01-02",
+    sentDate: undefined,
+    qtyTotal: undefined,
+  };
+  const map = new Map([["12345", ACCOUNT]]);
+
+  it("appends .uat to requester and recipient emails when masking is on", () => {
+    const { sfRecords, itemRecords } = buildRecords([row], map, ".uat");
+    expect(sfRecords[0].Email_Address__c).toBe("student@example.com.uat");
+    expect(itemRecords[0].Recipient_Email__c).toBe("recipient@example.org.uat");
+    // Mailing-address entries go to Comments__c and are never masked
+    expect(itemRecords[1].Comments__c).toBe("123 Main St");
+  });
+
+  it("leaves emails unchanged when masking is off", () => {
+    const { sfRecords, itemRecords } = buildRecords([row], map);
+    expect(sfRecords[0].Email_Address__c).toBe("student@example.com");
+    expect(itemRecords[0].Recipient_Email__c).toBe("recipient@example.org");
+  });
+});

@@ -49,6 +49,7 @@ import {
   str,
   toDate,
   cleanEmail,
+  maskEmailForEnvironment,
   getAccessToken,
   getSfInstanceUrl,
   runBulkJob,
@@ -459,6 +460,7 @@ function mapToItemRecords(
 function buildRecords(
   rows: ScopedRow[],
   accountMap: Map<string, AccountInfo>,
+  emailMaskingSuffix = "",
 ): {
   sfRecords: TranscriptRecord[];
   itemRecords: TranscriptItemRecord[];
@@ -473,11 +475,28 @@ function buildRecords(
     // results sheet error CSV.
     const account = accountMap.get(studentId);
 
-    sfRecords.push(
-      mapToTranscriptRecord(raw, parentId, studentId, requestDate, sentDate, account),
+    const record = mapToTranscriptRecord(
+      raw, parentId, studentId, requestDate, sentDate, account,
     );
+    // Non-production orgs: append the masking suffix (e.g. ".uat") so no real
+    // address is stored. Blank suffix (production) leaves emails unchanged.
+    if (record.Email_Address__c) {
+      record.Email_Address__c = maskEmailForEnvironment(
+        String(record.Email_Address__c),
+        emailMaskingSuffix,
+      );
+    }
+    sfRecords.push(record);
 
     const items = mapToItemRecords(raw, parentId, sentDate, qtyTotal);
+    for (const item of items) {
+      if (item.Recipient_Email__c) {
+        item.Recipient_Email__c = maskEmailForEnvironment(
+          String(item.Recipient_Email__c),
+          emailMaskingSuffix,
+        );
+      }
+    }
     itemRecords.push(...items);
   }
 
@@ -571,6 +590,11 @@ export const transcriptRequestImport = flow({
 
     if (!fileId) throw new Error("Transcript Request File ID config var is empty.");
 
+    // Same toggle as the Student / Instructor / Associate imports.
+    const emailMaskingEnabled =
+      String(configVars["Email Masking Suffix .uat"]) === "true";
+    const emailMaskingSuffix = emailMaskingEnabled ? ".uat" : "";
+
     const gdToken = getAccessToken(gdConn);
     const sfToken = getAccessToken(sfConn);
     const sfBase  = getSfInstanceUrl(sfConn);
@@ -614,7 +638,11 @@ export const transcriptRequestImport = flow({
     }
 
     // ── Step 3: Build SF records (all submitted; unmatched accounts fail in SF) ─
-    const { sfRecords, itemRecords } = buildRecords(rows, accountMap);
+    const { sfRecords, itemRecords } = buildRecords(
+      rows,
+      accountMap,
+      emailMaskingSuffix,
+    );
     logger.info(
       `[Transcript Request Import] Records ready — ` +
         `parents=${sfRecords.length}, items=${itemRecords.length}`,
