@@ -33,6 +33,7 @@ import paymentsFlows from "./paymentsFlow";
 import enrollmentFlows from "./enrollmentFlow";
 import enrollmentsImportAllTimeFlows from "./enrollmentsImportAllTime";
 import enrollmentWaiverFlows from "./enrollmentWaiverFlow";
+import transcriptAllowanceBackfillFlows from "./transcriptAllowanceBackfillFlow";
 import transcriptRequestFlows from "./transcriptRequestFlow";
 import textbookFlows from "./textbookFlow";
 import certificateProgramFlows from "./certificateProgramFlow";
@@ -67,6 +68,7 @@ export default integration({
     ...courseTimecardFlows, // 11. Course Timecard
     ...enrollmentFlows, // 12. Enrollment
     ...enrollmentWaiverFlows, // 13. Enrollment Waiver
+    ...transcriptAllowanceBackfillFlows, // 13b. Transcript Allowance Backfill
     ...transcriptRequestFlows, // 14. Transcript Request
     ...courseworkFlows, // 15. Coursework
     ...textbookFlows, // 16. Textbook

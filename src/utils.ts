@@ -220,6 +220,20 @@ export function str(v: string | undefined): string {
 }
 
 /**
+ * Normalize a Student_ID for matching against Account/Contact.Student_ID_4D__c.
+ * Salesforce stores these without leading zeros (confirmed 2026-12-01 — a UAT
+ * backfill run missed 27 real students because the source sheet had
+ * "01038173" where Salesforce has "1038173"). Strips leading zeros from
+ * purely numeric IDs only; non-numeric IDs (e.g. "SP51387") pass through
+ * unchanged. An all-zero string collapses to "0" rather than "".
+ */
+export function normalizeStudentId(v: string | undefined): string {
+  const s = str(v);
+  if (!/^\d+$/.test(s)) return s;
+  return s.replace(/^0+(?=\d)/, "");
+}
+
+/**
  * Clean an email value from the source TSV:
  * - Multiple comma-separated emails → blank (can't pick one, migrate without email)
  * - "Name: email@domain" format → extract the email portion only

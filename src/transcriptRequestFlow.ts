@@ -50,6 +50,7 @@ import {
   toDate,
   cleanEmail,
   maskEmailForEnvironment,
+  normalizeStudentId,
   getAccessToken,
   getSfInstanceUrl,
   runBulkJob,
@@ -234,7 +235,9 @@ async function streamRawRows(
         rows.push({
           raw: row,
           parentId,
-          studentId:   str(row.Student_ID).trim(),
+          // Normalized (leading zeros stripped) to match how Salesforce
+          // stores Student_ID_4D__c — see normalizeStudentId in utils.ts.
+          studentId:   normalizeStudentId(row.Student_ID),
           requestDate,
           sentDate:    parseDate(row.Sent_Date),
           qtyTotal:    toQtyString(row.Quantity_Total),
