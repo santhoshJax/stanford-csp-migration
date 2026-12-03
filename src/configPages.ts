@@ -330,6 +330,27 @@ export const configPages = {
           "Order with at least one line item is changed to Activated. Orders without " +
           "line items stay Draft.",
       }),
+      "Registration Correction Sheet ID": configVar({
+        stableKey: "rcor2026-1202-4c10-8c20-1b2c3d4e5f20",
+        dataType: "string",
+        default: "",
+        description:
+          "Google Sheets spreadsheet ID of the CSP registration address corrections, used only when " +
+          "Registration Correction Enabled is true. Needs an 'Order Error Rows' and a 'Card Payment " +
+          "Method Error Rows' tab, keyed by External_ID_4D__c, with 'New Target - …' Country and State " +
+          "columns. Country and State come from the sheet, City and Postal Code only where the sheet " +
+          "really changed them; Street and everything else stay from the TSV. Leave blank when no " +
+          "correction is running.",
+      }),
+      "Registration Correction Enabled": configVar({
+        stableKey: "rcen2026-1202-4c11-8c20-1b2c3d4e5f21",
+        dataType: "boolean",
+        default: "false",
+        description:
+          "When true, Registration Import only processes the registrations listed in the Registration " +
+          "Correction Sheet and applies its address corrections (needs the sheet ID). Set to false to " +
+          "process all registration records normally, with the TSV addresses.",
+      }),
       "Registration Fee Product": configVar({
         stableKey: "rfee2026-1105-4c03-8c20-1b2c3d4e5f13",
         dataType: "string",

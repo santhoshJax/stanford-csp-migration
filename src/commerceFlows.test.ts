@@ -32,6 +32,12 @@ import {
   priorRegistrationOrderId,
   stripOrderTempKeys,
   TEMP_PRIOR_REGISTRATION_KEY,
+  applyAddressCorrection,
+  applyRegistrationCorrections,
+  isRealAddressChange,
+  parseCorrectionRows,
+  CARD_ADDRESS_FIELDS,
+  ORDER_ADDRESS_FIELDS,
 } from "./registrationFlow";
 import { parsePriceBookNames, resolvePriceBooks } from "./courseUtils";
 import { mapToProduct2 } from "./purchaseInventoryFlow";
@@ -1170,5 +1176,276 @@ describe("Registration 2-year scope (date OR Fall 2024+ term)", () => {
   it("Purchase and Payments each carry their own 2024-09-23 cutoff", () => {
     expect(PURCHASE_TWO_YEAR_CUTOFF).toBe("2024-09-23");
     expect(PAYMENTS_TWO_YEAR_CUTOFF).toBe("2024-09-23");
+  });
+});
+
+// ── Registration Import correction sheet (CSP address corrections, 2026-12) ──
+
+const CORRECTION_ORDER_HEADERS = [
+  "External_ID_4D__c",
+  "BillingStreet",
+  "BillingCity",
+  "Source - BillingCountryCode",
+  "Source - BillingStateCode",
+  "New Target - BillingCountryCode",
+  "New Target - BillingStateCode",
+  "BillingPostalCode",
+  "Correction Notes",
+];
+const CORRECTION_CARD_HEADERS = [
+  "External_ID_4D__c",
+  "PaymentMethodStreet",
+  "PaymentMethodCity",
+  "Source - PaymentMethodCountryCode",
+  "Source - PaymentMethodStateCode",
+  "New Target - Payment Method Country Code",
+  "New Target - Payment Method State Code",
+  "PaymentMethodPostalCode",
+];
+
+describe("Registration correction sheet — parsing", () => {
+  it("reads New Target country/state and city/postal code per External ID", () => {
+    const map = parseCorrectionRows(
+      [
+        CORRECTION_ORDER_HEADERS,
+        [
+          "REG-592398126",
+          "133-137 Fetter Lane",
+          "London",
+          "GB",
+          "LO",
+          "GB",
+          "",
+          "EC4A1BF",
+          "CORRECTED",
+        ],
+        [
+          "REG-592380658",
+          "x",
+          "San Juan",
+          "PR",
+          "PU",
+          "us",
+          "pr",
+          "969",
+          "CORRECTED",
+        ],
+        ["", "no id", "", "", "", "", "", "", ""],
+      ],
+      ORDER_ADDRESS_FIELDS,
+    );
+    expect(map.size).toBe(2);
+    expect(map.get("REG-592398126")).toEqual({
+      country: "GB",
+      state: "",
+      city: "London",
+      postalCode: "EC4A1BF",
+    });
+    expect(map.get("REG-592380658")).toMatchObject({
+      country: "US",
+      state: "PR",
+    });
+  });
+
+  it("matches the card tab's spaced headers", () => {
+    const map = parseCorrectionRows(
+      [
+        CORRECTION_CARD_HEADERS,
+        [
+          "REG-592386866",
+          "Hanebergstr. 28",
+          "Munich",
+          "DE",
+          "BA",
+          "DE",
+          "",
+          "80637",
+        ],
+      ],
+      CARD_ADDRESS_FIELDS,
+    );
+    expect(map.get("REG-592386866")).toEqual({
+      country: "DE",
+      state: "",
+      city: "Munich",
+      postalCode: "80637",
+    });
+  });
+
+  it("fails loudly when the New Target columns are missing", () => {
+    expect(() =>
+      parseCorrectionRows(
+        [
+          ["External_ID_4D__c", "BillingCity"],
+          ["REG-1", "x"],
+        ],
+        ORDER_ADDRESS_FIELDS,
+      ),
+    ).toThrow(/New Target - BillingCountryCode/);
+  });
+});
+
+describe("Registration correction sheet — real change vs Excel damage", () => {
+  it.each([
+    ["Munich", "80637", true],
+    ["Ljubljana", "1133", true],
+    ["SP5 2BT", "630001", true],
+    ["1230", "01230", false],
+    ["0", "00000", false],
+    ["8023.0", "08023", false],
+    ["2001-01-06 00:00:00", "1-6-1", false],
+    ["1/6/2001", "1-6-1", false],
+    ["London", "London", false],
+    ["london", "London", false],
+    ["Flat 105, Shriram", "Flat 105,  Shriram", false],
+    ["", "Paris", false],
+  ])("sheet %p vs TSV %p → real change %p", (sheet, tsv, expected) => {
+    expect(isRealAddressChange(sheet, tsv)).toBe(expected);
+  });
+});
+
+describe("Registration correction sheet — applying to records", () => {
+  it("Order REG-592398126: London GB 'LO' → no state, rest from the TSV", () => {
+    const order: Record<string, unknown> = {
+      External_ID_4D__c: "REG-592398126",
+      BillingStreet: "133-137 Fetter Lane",
+      BillingCity: "London",
+      BillingCountryCode: "GB",
+      BillingStateCode: "LO",
+      BillingPostalCode: "EC4A1BF",
+    };
+    const applied = applyAddressCorrection(
+      order,
+      { country: "GB", state: "", city: "London", postalCode: "EC4A1BF" },
+      ORDER_ADDRESS_FIELDS,
+    );
+    expect(order).toEqual({
+      External_ID_4D__c: "REG-592398126",
+      BillingStreet: "133-137 Fetter Lane",
+      BillingCity: "London",
+      BillingCountryCode: "GB",
+      BillingPostalCode: "EC4A1BF",
+    });
+    expect(applied).toEqual({
+      country: false,
+      state: true,
+      city: false,
+      postalCode: false,
+    });
+  });
+
+  it("keeps the TSV postal code and street when Excel damaged them", () => {
+    const order: Record<string, unknown> = {
+      BillingStreet: "1-6-1",
+      BillingCity: "Great Barrington",
+      BillingCountryCode: "AD",
+      BillingStateCode: "MA",
+      BillingPostalCode: "01230",
+    };
+    applyAddressCorrection(
+      order,
+      {
+        country: "US",
+        state: "MA",
+        city: "Great Barrington",
+        postalCode: "1230",
+      },
+      ORDER_ADDRESS_FIELDS,
+    );
+    expect(order).toMatchObject({
+      BillingStreet: "1-6-1",
+      BillingCountryCode: "US",
+      BillingStateCode: "MA",
+      BillingPostalCode: "01230",
+    });
+  });
+
+  it("applies the intended city / postal code fixes (Ljubljana swap)", () => {
+    const card: Record<string, unknown> = {
+      PaymentMethodCity: "1133",
+      PaymentMethodPostalCode: "Ljubljana",
+      PaymentMethodCountryCode: "SI",
+      PaymentMethodStateCode: "LJ",
+    };
+    applyAddressCorrection(
+      card,
+      { country: "SI", state: "", city: "Ljubljana", postalCode: "1133" },
+      CARD_ADDRESS_FIELDS,
+    );
+    expect(card).toEqual({
+      PaymentMethodCity: "Ljubljana",
+      PaymentMethodPostalCode: "1133",
+      PaymentMethodCountryCode: "SI",
+    });
+  });
+
+  it("correction mode sends only the sheet's registrations; otherwise corrects and keeps all", () => {
+    const corrections = {
+      orders: new Map([["REG-2", { country: "CN", state: "" }]]),
+      cards: new Map([["REG-2", { country: "CN", state: "" }]]),
+    };
+    const make = () => ({
+      cards: [
+        {
+          External_ID_4D__c: "REG-1",
+          PaymentMethodCountryCode: "US",
+          PaymentMethodStateCode: "CA",
+        },
+        {
+          External_ID_4D__c: "REG-2",
+          PaymentMethodCountryCode: "HK",
+          PaymentMethodStateCode: "HO",
+        },
+      ],
+      orders: [
+        {
+          External_ID_4D__c: "REG-1",
+          BillingCountryCode: "US",
+          BillingStateCode: "CA",
+        },
+        {
+          External_ID_4D__c: "REG-2",
+          BillingCountryCode: "HK",
+          BillingStateCode: "HO",
+        },
+      ],
+    });
+    const a = make();
+    const only = applyRegistrationCorrections(
+      a.cards,
+      a.orders,
+      corrections,
+      true,
+    );
+    expect(only.orders).toEqual([
+      { External_ID_4D__c: "REG-2", BillingCountryCode: "CN" },
+    ]);
+    expect(only.cards).toEqual([
+      { External_ID_4D__c: "REG-2", PaymentMethodCountryCode: "CN" },
+    ]);
+    expect(only.stats).toMatchObject({
+      ordersDropped: 1,
+      cardsDropped: 1,
+      ordersCorrected: 1,
+      cardsCorrected: 1,
+    });
+
+    const b = make();
+    const all = applyRegistrationCorrections(
+      b.cards,
+      b.orders,
+      corrections,
+      false,
+    );
+    expect(all.orders).toHaveLength(2);
+    expect(all.orders[0]).toEqual({
+      External_ID_4D__c: "REG-1",
+      BillingCountryCode: "US",
+      BillingStateCode: "CA",
+    });
+    expect(all.orders[1]).toEqual({
+      External_ID_4D__c: "REG-2",
+      BillingCountryCode: "CN",
+    });
   });
 });

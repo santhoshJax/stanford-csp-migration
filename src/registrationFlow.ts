@@ -341,6 +341,8 @@ import {
   getAccessToken,
   getSfInstanceUrl,
   runBulkJob,
+  withTransientRetry,
+  describeHttpError,
 } from "./utils";
 import { createPerObjectResultsSheet } from "./reportResults";
 import {
@@ -378,6 +380,10 @@ const SF_REFUND = "Refund";
 // them. Recent rows are all in scope, so 5,000 rows ≈ 5,000 Orders per
 // execution, which leaves room for round 2 (activation) as well.
 const MAX_ROWS = 5_000;
+// Correction mode only sends the correction sheet's registrations (~1,500 for
+// the whole file), so each window does little Salesforce work and can read
+// more rows: ~21 windows instead of ~101 (2026-12-02).
+const CORRECTION_MODE_MAX_ROWS = 25_000;
 
 // 2-year scope filter — UPDATED 2026-11-16 (Santhosh): a registration is in
 // scope when EITHER
@@ -1466,6 +1472,323 @@ async function streamAndMapWindow(
   });
 }
 
+// ── Correction sheet (CSP address corrections) ────────────────────────────────
+
+/*
+ * Registration Import correction sheet (CSP address corrections, 2026-12).
+ *
+ * The client returned the 17 Nov Order / CardPaymentMethod error rows with
+ * corrected billing addresses, one tab per object:
+ *   - "Order Error Rows"                  → Order.Billing*
+ *   - "Card Payment Method Error Rows"    → CardPaymentMethod.PaymentMethod*
+ * Both tabs are keyed by External_ID_4D__c ("REG-{Registration ID}").
+ *
+ * What is taken from the sheet (everything else still comes from the TSV):
+ *   - Country and State: always, from the "New Target - …" columns. A blank
+ *     State means "no state" (CSP rule: non-US state data is not migrated).
+ *   - City and Postal Code: only when the sheet value is a real change from
+ *     the TSV value. The sheet went through Excel, which dropped leading zeros
+ *     from postal codes ("01230" → "1230") and turned some values into dates
+ *     ("1-6-1" → "2001-01-06"); those are not real changes and are ignored,
+ *     so the TSV value is kept. Real changes are the intended fixes, e.g.
+ *     City "80637" → "Munich", or City/Postal Code swapped back.
+ *   - Street: never. It is always the TSV value.
+ */
+
+export const REGISTRATION_CORRECTION_ENABLED_CONFIG_VAR =
+  "Registration Correction Enabled";
+export const REGISTRATION_CORRECTION_SHEET_CONFIG_VAR =
+  "Registration Correction Sheet ID";
+
+export const ORDER_CORRECTION_TAB = "Order Error Rows";
+export const CARD_CORRECTION_TAB = "Card Payment Method Error Rows";
+
+export interface AddressCorrection {
+  /** Always applied. "" = no country. */
+  country: string;
+  /** Always applied. "" = no state. */
+  state: string;
+  /** Applied only when it is a real change from the TSV value. */
+  city?: string;
+  /** Applied only when it is a real change from the TSV value. */
+  postalCode?: string;
+}
+
+export interface RegistrationCorrections {
+  orders: Map<string, AddressCorrection>;
+  cards: Map<string, AddressCorrection>;
+}
+
+/** Salesforce field names of the address on each object. */
+export interface AddressFieldNames {
+  country: string;
+  state: string;
+  city: string;
+  postalCode: string;
+}
+
+export const ORDER_ADDRESS_FIELDS: AddressFieldNames = {
+  country: "BillingCountryCode",
+  state: "BillingStateCode",
+  city: "BillingCity",
+  postalCode: "BillingPostalCode",
+};
+
+export const CARD_ADDRESS_FIELDS: AddressFieldNames = {
+  country: "PaymentMethodCountryCode",
+  state: "PaymentMethodStateCode",
+  city: "PaymentMethodCity",
+  postalCode: "PaymentMethodPostalCode",
+};
+
+/** "New Target - BillingCountryCode" and "new target billing country code" → same key. */
+function headerKey(h: string): string {
+  return h.toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+const ID_HEADER = headerKey("External_ID_4D__c");
+
+function sheetColumns(fields: AddressFieldNames): {
+  country: string;
+  state: string;
+  city: string;
+  postalCode: string;
+} {
+  return {
+    country: headerKey(`New Target - ${fields.country}`),
+    state: headerKey(`New Target - ${fields.state}`),
+    city: headerKey(fields.city),
+    postalCode: headerKey(fields.postalCode),
+  };
+}
+
+function normalizeSpaces(v: string | undefined | null): string {
+  return String(v ?? "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function toCode(v: string | undefined): string {
+  const s = normalizeSpaces(v).toUpperCase();
+  return s === "BLANK" ? "" : s;
+}
+
+/**
+ * Turns the rows of one correction tab (first row = headers) into a map of
+ * External_ID_4D__c → correction. Rows without an External ID are skipped.
+ * Throws when the tab lacks the ID or New Target columns, so a wrongly
+ * named sheet fails loudly instead of silently correcting nothing.
+ */
+export function parseCorrectionRows(
+  rows: string[][],
+  fields: AddressFieldNames,
+): Map<string, AddressCorrection> {
+  const map = new Map<string, AddressCorrection>();
+  if (rows.length < 2) return map;
+  const headers = rows[0].map((h) => headerKey(String(h ?? "")));
+  const cols = sheetColumns(fields);
+  const idx = {
+    id: headers.indexOf(ID_HEADER),
+    country: headers.indexOf(cols.country),
+    state: headers.indexOf(cols.state),
+    city: headers.indexOf(cols.city),
+    postalCode: headers.indexOf(cols.postalCode),
+  };
+  const missing = [
+    idx.id === -1 ? "External_ID_4D__c" : "",
+    idx.country === -1 ? `New Target - ${fields.country}` : "",
+    idx.state === -1 ? `New Target - ${fields.state}` : "",
+  ].filter(Boolean);
+  if (missing.length > 0) {
+    throw new Error(
+      `correction tab is missing column(s): ${missing.join(", ")}`,
+    );
+  }
+  for (const row of rows.slice(1)) {
+    const extId = normalizeSpaces(row[idx.id]);
+    if (!extId) continue;
+    const correction: AddressCorrection = {
+      country: toCode(row[idx.country]),
+      state: toCode(row[idx.state]),
+    };
+    if (idx.city !== -1) correction.city = normalizeSpaces(row[idx.city]);
+    if (idx.postalCode !== -1) {
+      correction.postalCode = normalizeSpaces(row[idx.postalCode]);
+    }
+    map.set(extId, correction);
+  }
+  return map;
+}
+
+/**
+ * True when the correction sheet's City / Postal Code is a real change from
+ * the TSV value, not the same value after Excel opened the file:
+ *   - same text, ignoring extra spaces and letter case       → not a change
+ *   - a date ("2001-01-06", "2001-01-06 00:00:00", "1/6/2001") → not a change
+ *   - same number with leading zeros lost ("1230" / "01230") → not a change
+ * A blank sheet value is never a change (it can't clear the TSV value).
+ */
+export function isRealAddressChange(
+  sheetValue: string | undefined,
+  tsvValue: string | undefined,
+): boolean {
+  const sheet = normalizeSpaces(sheetValue);
+  const tsv = normalizeSpaces(tsvValue);
+  if (!sheet) return false;
+  if (sheet.toLowerCase() === tsv.toLowerCase()) return false;
+  // Excel / Google Sheets dates: "2001-01-06", "2001-01-06 00:00:00", "1/6/2001".
+  if (/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$/.test(sheet)) return false;
+  if (/^\d{1,2}\/\d{1,2}\/\d{2,4}( \d{1,2}:\d{2}(:\d{2})?)?$/.test(sheet)) {
+    return false;
+  }
+  const sheetDigits = sheet.replace(/\.0$/, "");
+  if (/^\d+$/.test(sheetDigits) && /^\d+$/.test(tsv)) {
+    if (sheetDigits.replace(/^0+/, "") === tsv.replace(/^0+/, "")) return false;
+  }
+  return true;
+}
+
+export interface CorrectionApplied {
+  country: boolean;
+  state: boolean;
+  city: boolean;
+  postalCode: boolean;
+}
+
+/**
+ * Applies one correction to a mapped Order or CardPaymentMethod record, in
+ * place. Country and State are set from the sheet (a blank value removes the
+ * field); City and Postal Code only when isRealAddressChange. Street is
+ * never touched. Returns which fields changed.
+ */
+export function applyAddressCorrection(
+  record: Record<string, unknown>,
+  correction: AddressCorrection,
+  fields: AddressFieldNames,
+): CorrectionApplied {
+  const applied: CorrectionApplied = {
+    country: false,
+    state: false,
+    city: false,
+    postalCode: false,
+  };
+  const setCode = (field: string, value: string): boolean => {
+    const before = String(record[field] ?? "");
+    if (value) record[field] = value;
+    else delete record[field];
+    return before !== value;
+  };
+  applied.country = setCode(fields.country, correction.country);
+  applied.state = setCode(fields.state, correction.state);
+  for (const key of ["city", "postalCode"] as const) {
+    const field = fields[key];
+    const sheetValue = correction[key];
+    if (isRealAddressChange(sheetValue, record[field] as string | undefined)) {
+      record[field] = normalizeSpaces(sheetValue);
+      applied[key] = true;
+    }
+  }
+  return applied;
+}
+
+export interface CorrectionStats {
+  ordersCorrected: number;
+  cardsCorrected: number;
+  ordersDropped: number;
+  cardsDropped: number;
+  fieldCounts: Record<string, number>;
+}
+
+/**
+ * Applies the sheet to one window's mapped records. When `onlySheetRecords`
+ * is true (correction mode), records whose registration is in neither tab
+ * are removed, so only the corrected registrations are sent.
+ */
+export function applyRegistrationCorrections(
+  cards: Record<string, unknown>[],
+  orders: Record<string, unknown>[],
+  corrections: RegistrationCorrections,
+  onlySheetRecords: boolean,
+  extIdField = "External_ID_4D__c",
+): {
+  cards: Record<string, unknown>[];
+  orders: Record<string, unknown>[];
+  stats: CorrectionStats;
+} {
+  const stats: CorrectionStats = {
+    ordersCorrected: 0,
+    cardsCorrected: 0,
+    ordersDropped: 0,
+    cardsDropped: 0,
+    fieldCounts: {},
+  };
+  const inSheet = new Set([
+    ...corrections.orders.keys(),
+    ...corrections.cards.keys(),
+  ]);
+  const run = (
+    records: Record<string, unknown>[],
+    map: Map<string, AddressCorrection>,
+    fields: AddressFieldNames,
+    label: "order" | "card",
+  ): Record<string, unknown>[] => {
+    const kept: Record<string, unknown>[] = [];
+    for (const record of records) {
+      const extId = String(record[extIdField] ?? "");
+      if (onlySheetRecords && !inSheet.has(extId)) {
+        if (label === "order") stats.ordersDropped++;
+        else stats.cardsDropped++;
+        continue;
+      }
+      const correction = map.get(extId);
+      if (correction) {
+        const applied = applyAddressCorrection(record, correction, fields);
+        if (label === "order") stats.ordersCorrected++;
+        else stats.cardsCorrected++;
+        for (const [k, changed] of Object.entries(applied)) {
+          if (!changed) continue;
+          const key = `${label} ${k}`;
+          stats.fieldCounts[key] = (stats.fieldCounts[key] ?? 0) + 1;
+        }
+      }
+      kept.push(record);
+    }
+    return kept;
+  };
+  return {
+    cards: run(cards, corrections.cards, CARD_ADDRESS_FIELDS, "card"),
+    orders: run(orders, corrections.orders, ORDER_ADDRESS_FIELDS, "order"),
+    stats,
+  };
+}
+
+async function readTab(
+  spreadsheetId: string,
+  accessToken: string,
+  tab: string,
+): Promise<string[][]> {
+  const { data } = await axios.get<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(`'${tab}'!A:AZ`)}`,
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+  );
+  return data.values ?? [];
+}
+
+/** Reads both tabs of the Registration correction sheet (a Google Sheet). */
+export async function loadRegistrationCorrections(
+  spreadsheetId: string,
+  accessToken: string,
+): Promise<RegistrationCorrections> {
+  const [orderRows, cardRows] = await Promise.all([
+    readTab(spreadsheetId, accessToken, ORDER_CORRECTION_TAB),
+    readTab(spreadsheetId, accessToken, CARD_CORRECTION_TAB),
+  ]);
+  return {
+    orders: parseCorrectionRows(orderRows, ORDER_ADDRESS_FIELDS),
+    cards: parseCorrectionRows(cardRows, CARD_ADDRESS_FIELDS),
+  };
+}
+
 // ── Bulk upsert helper ────────────────────────────────────────────────────────
 
 async function upsertInBatches(
@@ -1634,6 +1957,29 @@ export const registrationImport = flow({
           : "round 1: Orders created/refreshed as Draft"),
     );
 
+    // ── Correction sheet (CSP address corrections) ───────────────────────────
+    // Same as the Student / Course correction modes: Correction Enabled = true
+    // → only the sheet's registrations are sent, with the sheet's addresses.
+    // Correction Enabled = false → normal run, the sheet is not read at all
+    // (even if its ID is still filled in) and every address comes from the TSV.
+    const correctionOnly =
+      String(configVars[REGISTRATION_CORRECTION_ENABLED_CONFIG_VAR]) === "true";
+    const correctionSheetId = String(
+      (configVars as Record<string, unknown>)[
+        REGISTRATION_CORRECTION_SHEET_CONFIG_VAR
+      ] ?? "",
+    ).trim();
+    if (correctionOnly && !correctionSheetId) {
+      throw new Error(
+        `${REGISTRATION_CORRECTION_ENABLED_CONFIG_VAR} is true but ` +
+          `${REGISTRATION_CORRECTION_SHEET_CONFIG_VAR} is empty.`,
+      );
+    }
+    // The sheet itself is read further down, only in windows that have
+    // registrations to send. The early windows are all out of scope and finish
+    // in a second or two; reading the sheet in each of them went over Google's
+    // 60 reads/minute limit (HTTP 429, 2026-12-02).
+
     // ── Build email cache + stream/map this window in parallel ───────────────
     // Neither depends on the other any more: AccountId/BillToContactId are
     // resolved by Salesforce itself (external-ID relationship syntax), so
@@ -1656,7 +2002,7 @@ export const registrationImport = flow({
         fileId,
         gdToken,
         byteOffset,
-        MAX_ROWS,
+        correctionOnly ? CORRECTION_MODE_MAX_ROWS : MAX_ROWS,
         knownHeaders,
         logger,
         orderBook.id,
@@ -1726,6 +2072,70 @@ export const registrationImport = flow({
         `[Registration Import] Window ${windowNumber}: Enrollment rows read=${enrollmentRows}, ` +
           `early sign-ups kept for a Fall 2024+ course=${termMatched}, ` +
           `dropped=${windowResult.termCandidates.length - termMatched}`,
+      );
+    }
+
+    // ── Apply the correction sheet to this window ───────────────────────────
+    let corrections: RegistrationCorrections | undefined;
+    const windowHasRecords =
+      cardPaymentMethods.length > 0 || orders.length > 0 || payments.length > 0;
+    if (correctionOnly && windowHasRecords) {
+      try {
+        corrections = await withTransientRetry(
+          () => loadRegistrationCorrections(correctionSheetId, gdToken),
+          {
+            // Google's read quota is per minute: waits 20s, then 30s (the
+            // helper's cap) up to 4 times — about 2 minutes in all.
+            baseDelayMs: 20_000,
+            onRetry: (attempt, err, delayMs) =>
+              logger.warn(
+                `[Registration Import] Correction sheet read failed (${describeHttpError(err)}), ` +
+                  `retry ${attempt} in ${Math.round(delayMs / 1000)}s…`,
+              ),
+          },
+        );
+      } catch (err) {
+        const e = err as { response?: { status: number; data: unknown } };
+        const detail = e.response
+          ? `HTTP ${e.response.status} – ${JSON.stringify(e.response.data)}`
+          : String(err);
+        // Stop rather than load the uncorrected addresses (or, in correction
+        // mode, every registration in the window).
+        throw new Error(
+          `[Registration Import] Could not read the correction sheet: ${detail}`,
+        );
+      }
+      logger.info(
+        `[Registration Import] Correction sheet loaded — ${corrections.orders.size} Order row(s), ` +
+          `${corrections.cards.size} CardPaymentMethod row(s); ` +
+          "correction mode: only these registrations are sent",
+      );
+    }
+    if (corrections) {
+      const corrected = applyRegistrationCorrections(
+        cardPaymentMethods,
+        orders,
+        corrections,
+        correctionOnly,
+        EXT_ID_FIELD,
+      );
+      cardPaymentMethods = corrected.cards;
+      orders = corrected.orders;
+      if (correctionOnly) {
+        const keep = new Set(orders.map((o) => o[EXT_ID_FIELD] as string));
+        payments = payments.filter((p) => keep.has(p[EXT_ID_FIELD] as string));
+      }
+      const s = corrected.stats;
+      const fields = Object.entries(s.fieldCounts)
+        .map(([k, n]) => `${k}=${n}`)
+        .join(", ");
+      logger.info(
+        `[Registration Import] Window ${windowNumber} corrections — Orders corrected=${s.ordersCorrected}, ` +
+          `CardPaymentMethods corrected=${s.cardsCorrected}` +
+          (fields ? ` (changed: ${fields})` : "") +
+          (correctionOnly
+            ? `; not in the sheet, not sent: Orders=${s.ordersDropped}, CardPaymentMethods=${s.cardsDropped}`
+            : ""),
       );
     }
 
