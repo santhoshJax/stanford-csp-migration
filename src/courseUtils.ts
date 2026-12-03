@@ -331,6 +331,30 @@ export function parseCourseTime(s: string | undefined | null): {
 
 // ── Numeric helpers ───────────────────────────────────────────────────────────
 
+/**
+ * EnrollmentCapacity for a CourseOffering.
+ *
+ * 4D let staff enroll more students than Max_Enrollment. Salesforce's
+ * capacity check rejects an enrollment once EnrolleeCount reaches
+ * EnrollmentCapacity ("<course> is full"), so those over-enrolled courses
+ * could not get all their enrollments. CSP decision (Sprint 11 Data Demo,
+ * 10/7): keep the rule and raise the capacity to the actual enrollment.
+ *
+ * Enrollment_Count (Course.txt) equals the number of "Enrolled" rows in
+ * Enrollment.txt for every course, so capacity = the larger of
+ * Max_Enrollment and Enrollment_Count. A blank/0 Max_Enrollment stays unset
+ * (no capacity), as before.
+ */
+export function enrollmentCapacity(
+  maxEnrollment: string | undefined,
+  enrollmentCount: string | undefined,
+): number | null {
+  const max = parseIntVal(maxEnrollment);
+  if (max === null) return null;
+  const count = parseIntVal(enrollmentCount);
+  return count !== null && count > max ? count : max;
+}
+
 export function parseIntVal(v: string | undefined | null): number | null {
   if (!v?.trim()) return null;
   const s = v.trim();

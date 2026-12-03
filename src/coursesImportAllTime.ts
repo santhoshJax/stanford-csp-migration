@@ -33,6 +33,8 @@
  * made (and left in place) by the other two tiers:
  *   - Enrollment_Count → EnrolleeCount: system-calculated/read-only in
  *     Salesforce, cannot be written via API (same as Tier 1 and Tier 2).
+ *     It is still read to raise EnrollmentCapacity on over-enrolled courses
+ *     (see enrollmentCapacity() in courseUtils).
  *   - Units → LearningCourse.DurationUnit: only CourseOffering.Units__c is
  *     written; Tier 1/2 never set DurationUnit either.
  *   - Cancelled → CourseOffering.Status: Tier 1/2 only fold Cancelled into
@@ -70,6 +72,7 @@ import {
   normaliseCatalogNotes,
   parseBool,
   normaliseFormat,
+  enrollmentCapacity,
   parseIntVal,
   parseFloatVal,
   parseTuition,
@@ -329,6 +332,7 @@ interface RawCourseRow {
   Start_Date?: string;
   End_Date?: string;
   Max_Enrollment?: string;
+  Enrollment_Count?: string;
   Catalog_Notes?: string;
   Description?: string;
   Units?: string;
@@ -853,7 +857,13 @@ export const coursesImportAllTime = flow({
         }
         // EnrolleeCount is system-calculated (read-only) — cannot be written
         // via API, same as Tier 1 and Tier 2.
-        setInt("EnrollmentCapacity", row.Max_Enrollment);
+        // Capacity raised to the actual 4D enrollment where 4D over-enrolled
+        // (CSP decision 10/7) — see enrollmentCapacity() in courseUtils.
+        const capacity = enrollmentCapacity(
+          row.Max_Enrollment,
+          row.Enrollment_Count,
+        );
+        if (capacity !== null) co.EnrollmentCapacity = capacity;
         setFloat("Units__c", row.Units);
         // Tuition 0 is kept (free course), see parseTuition.
         const tuition = parseTuition(row.Tuition);

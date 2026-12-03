@@ -44,6 +44,7 @@ import {
   normaliseFormat,
   parseWeekdays,
   parseCourseTime,
+  enrollmentCapacity,
   parseIntVal,
   parseFloatVal,
   parseTuition,
@@ -1069,7 +1070,13 @@ export const coursesImport5Year = flow({
         setDate("EndDate", row.End_Date);
         // EnrolleeCount is system-calculated (read-only) — cannot be written via API
         // setInt("EnrolleeCount", row.Enrollment_Count);
-        setInt("EnrollmentCapacity", row.Max_Enrollment);
+        // Capacity raised to the actual 4D enrollment where 4D over-enrolled
+        // (CSP decision 10/7) — see enrollmentCapacity() in courseUtils.
+        const capacity = enrollmentCapacity(
+          row.Max_Enrollment,
+          row.Enrollment_Count,
+        );
+        if (capacity !== null) co.EnrollmentCapacity = capacity;
         const dur = parseDurationSplit(row.Duration);
         if (dur !== null) {
           co.Duration_Value__c = dur.value;
