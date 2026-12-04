@@ -71,7 +71,9 @@
  *     (matches source format).
  *   - Audit fields (CreatedDate, LastModifiedDate): Requires "Set Audit Fields
  *     upon Record Creation" and "Create Audit Fields" permissions for the
- *     migration user — in progress (self-service, Salesforce admin task).
+ *     migration user. Salesforce only accepts them on create, so they are
+ *     sent for new COPs only — existing COPs are updated without them
+ *     (see splitByExistence).
  */
 
 import { flow, type Connection } from "@prismatic-io/spectral";
@@ -453,6 +455,50 @@ async function buildStudentCache(
 }
 
 // ── CourseOffering cache ──────────────────────────────────────────────────────
+
+/**
+ * External IDs of the "ENR-" COPs already in Salesforce. Used to keep the
+ * audit fields out of updates — see splitByExistence().
+ */
+async function buildExistingCopIdSet(
+  base: string,
+  token: string,
+): Promise<Set<string>> {
+  const records = await sfQueryAll<{ External_ID_4D__c: string }>(
+    base,
+    token,
+    "SELECT External_ID_4D__c FROM CourseOfferingParticipant WHERE External_ID_4D__c LIKE 'ENR-%'",
+  );
+  return new Set(records.map((r) => r.External_ID_4D__c).filter(Boolean));
+}
+
+/**
+ * CreatedDate / LastModifiedDate come from 4D (mapping doc) but Salesforce
+ * accepts them only when a record is CREATED ("Set Audit Fields upon Record
+ * Creation"). Sending them for an existing COP fails the whole row with
+ * INVALID_FIELD_FOR_INSERT_UPDATE, so a re-run could never update anything.
+ *
+ * New COPs keep their 4D audit dates; existing COPs are sent without them
+ * (their 4D dates were set when first created). The two groups are uploaded
+ * in separate bulk jobs, because the CSV header is the union of the batch's
+ * fields — mixing them would put the audit columns back on the updates.
+ */
+export function splitByExistence<T extends Record<string, unknown>>(
+  records: T[],
+  existingIds: Set<string>,
+): { newRecords: T[]; existingRecords: T[] } {
+  const newRecords: T[] = [];
+  const existingRecords: T[] = [];
+  for (const rec of records) {
+    if (existingIds.has(rec.External_ID_4D__c as string)) {
+      const { CreatedDate: _c, LastModifiedDate: _m, ...rest } = rec;
+      existingRecords.push(rest as T);
+    } else {
+      newRecords.push(rec);
+    }
+  }
+  return { newRecords, existingRecords };
+}
 
 async function buildCourseOfferingCache(
   base: string,
@@ -920,10 +966,29 @@ export const enrollmentImport = flow({
       };
     }
 
+    // ── Split new vs existing (audit fields only on create) ───────────────────
+    const existingIds = await buildExistingCopIdSet(sfBase, sfToken);
+    const { newRecords, existingRecords } = splitByExistence(
+      sfRecords as unknown as Record<string, unknown>[],
+      existingIds,
+    );
+    logger.info(
+      `[Enrollment Import] ${newRecords.length} new (with 4D CreatedDate/LastModifiedDate), ` +
+        `${existingRecords.length} existing (updated without audit fields)`,
+    );
+
     // ── Bulk upsert in batches of BULK_BATCH_SIZE ─────────────────────────────
+    // New and existing records never share a batch (see splitByExistence).
     const batches: EnrollmentCopRecord[][] = [];
-    for (let i = 0; i < sfRecords.length; i += BULK_BATCH_SIZE) {
-      batches.push(sfRecords.slice(i, i + BULK_BATCH_SIZE));
+    for (const group of [newRecords, existingRecords]) {
+      for (let i = 0; i < group.length; i += BULK_BATCH_SIZE) {
+        batches.push(
+          group.slice(
+            i,
+            i + BULK_BATCH_SIZE,
+          ) as unknown as EnrollmentCopRecord[],
+        );
+      }
     }
     logger.info(
       `[Enrollment Import] Submitting ${batches.length} bulk job(s) ` +

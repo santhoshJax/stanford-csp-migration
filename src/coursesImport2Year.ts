@@ -25,8 +25,10 @@ import {
   normaliseFormat,
   parseWeekdays,
   parseCourseTime,
+  enrollmentCapacity,
   parseIntVal,
   parseFloatVal,
+  parseTuition,
   stripSectionSuffix,
   extractSectionSuffix,
   formatFromSuffix,
@@ -1528,12 +1530,10 @@ export const coursesImport2Year = flow({
       // 6. CourseOffering
       let courseOfferingId: string | null = null;
       const isCancelled = parseBool(row.Cancelled) === true;
-      // Remap pre-2013 quarters to their 2013 equivalent (fa08 → fa13, wi11 → wi13, etc.)
-      const effectiveQuarter = (() => {
-        const m = /^([a-z]+)(\d+)$/i.exec(quarter);
-        if (m && parseInt(m[2], 10) < 13) return `${m[1].toLowerCase()}13`;
-        return quarter;
-      })();
+      // Link to the offering's own quarter. The old pre-2013 → 2013 remap
+      // (fa08 → fa13) was removed once the Quarter Import Before 2013 flow
+      // loaded the real fa88–sp12 AcademicSessions.
+      const effectiveQuarter = quarter.trim().toLowerCase();
       const co: Record<string, unknown> = {
         Name: code || sourceId,
         ...(sectionSuffix ? { SectionNumber: sectionSuffix } : {}),
@@ -1600,7 +1600,13 @@ export const coursesImport2Year = flow({
         setDate("EndDate", row.End_Date);
         // EnrolleeCount is system-calculated (read-only) — cannot be written via API
         // setInt("EnrolleeCount", row.Enrollment_Count);
-        setInt("EnrollmentCapacity", row.Max_Enrollment);
+        // Capacity raised to the actual 4D enrollment where 4D over-enrolled
+        // (CSP decision 10/7) — see enrollmentCapacity() in courseUtils.
+        const capacity = enrollmentCapacity(
+          row.Max_Enrollment,
+          row.Enrollment_Count,
+        );
+        if (capacity !== null) co.EnrollmentCapacity = capacity;
         const dur = parseDurationSplit(row.Duration);
         if (dur !== null) {
           co.Duration_Value__c = dur.value;
@@ -1610,7 +1616,9 @@ export const coursesImport2Year = flow({
         setStr("Course_Summary__c", row.Course_Summary);
         setDate("Drop_By_Date__c", row.Drop_By_Date);
         setFloat("Additional_Fee__c", row.Additional_Fee);
-        setFloat("Tuition_Amount__c", row.Tuition);
+        // Tuition 0 is kept (free course), see parseTuition.
+        const tuition = parseTuition(row.Tuition);
+        if (tuition !== null) co.Tuition_Amount__c = tuition;
         const staffNotes = str(row.Staff_Notes);
         if (staffNotes) co.Staff_Notes__c = staffNotes;
         const instrNotes = str(row.Instructor_Notes);
