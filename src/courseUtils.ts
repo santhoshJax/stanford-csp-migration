@@ -342,16 +342,21 @@ export function parseCourseTime(s: string | undefined | null): {
  *
  * Enrollment_Count (Course.txt) equals the number of "Enrolled" rows in
  * Enrollment.txt for every course, so capacity = the larger of
- * Max_Enrollment and Enrollment_Count. A blank/0 Max_Enrollment stays unset
- * (no capacity), as before.
+ * Max_Enrollment and Enrollment_Count.
+ *
+ * Max_Enrollment blank/0 ("no limit" in 4D): a blank capacity does not mean
+ * unlimited to Salesforce's standard check — UAT rejected every enrollment on
+ * those courses (19891_HS72A: Max 0, 66 enrolled, 0 loaded). So capacity =
+ * Enrollment_Count when the course has enrollments (option A, decided
+ * 2026-12-03); a course with no enrollments stays unset.
  */
 export function enrollmentCapacity(
   maxEnrollment: string | undefined,
   enrollmentCount: string | undefined,
 ): number | null {
   const max = parseIntVal(maxEnrollment);
-  if (max === null) return null;
   const count = parseIntVal(enrollmentCount);
+  if (max === null) return count;
   return count !== null && count > max ? count : max;
 }
 

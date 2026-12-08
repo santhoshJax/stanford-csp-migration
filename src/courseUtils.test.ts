@@ -49,8 +49,15 @@ describe("enrollmentCapacity", () => {
     expect(enrollmentCapacity("30", "")).toBe(30);
   });
 
-  it("leaves capacity unset when Max_Enrollment is blank or 0", () => {
-    expect(enrollmentCapacity("", "15")).toBeNull();
-    expect(enrollmentCapacity("0", "15")).toBeNull();
+  it("uses the enrollment count when Max_Enrollment is blank or 0 (no limit in 4D)", () => {
+    // 19891_HS72A: Max_Enrollment 0, Enrollment_Count 66
+    expect(enrollmentCapacity("0", "66")).toBe(66);
+    expect(enrollmentCapacity("", "15")).toBe(15);
+  });
+
+  it("leaves capacity unset when Max_Enrollment is blank or 0 and nobody enrolled", () => {
+    expect(enrollmentCapacity("0", "0")).toBeNull();
+    expect(enrollmentCapacity("", "")).toBeNull();
+    expect(enrollmentCapacity("0", undefined)).toBeNull();
   });
 });
