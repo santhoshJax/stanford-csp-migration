@@ -42,6 +42,11 @@
  *      flow against only the regular 2-year Course Flow's data will hit the
  *      risk above for most rows.
  *
+ * BATCH CHAINING (2026-12-04): ~585K records / 30 bulk jobs cannot finish in
+ * one 15-minute execution, so each execution sends BATCHES_PER_EXECUTION
+ * batches and invokes the flow again with the next batch number (see
+ * planBatchSlice). Start it once with no payload; it runs to the end.
+ *
  * External ID: "ENR-{Enrollment.ID}" — same pattern and same namespace as
  * the 2-year Enrollment flow. Re-running either flow safely upserts the
  * same records (no duplicates); running this flow will re-touch the same
@@ -449,6 +454,72 @@ function mapToEnrollmentCopAllTime(
   return record;
 }
 
+// ── Batch chaining ────────────────────────────────────────────────────────────
+//
+// The all-time file dedups to ~585K records = 30 bulk jobs of 20K, and each
+// job takes 2–5 minutes in Salesforce, so one execution can never finish
+// inside Prismatic's 15-minute limit (2026-12-03 run timed out after batch 5).
+// Each execution now re-reads the file and repeats the dedup (~25 s — the
+// dedup must see the whole file, since rows of one Registration + Student +
+// Course group can sit far apart), sends BATCHES_PER_EXECUTION batches, and
+// invokes the flow again with the next batch number until every batch is sent.
+
+/** Bulk jobs sent per execution (2 × up to ~5 min each stays well under 15). */
+export const BATCHES_PER_EXECUTION = 2;
+
+/**
+ * The record range one execution sends. `startBatch` is 0-based. Pure —
+ * tested directly.
+ */
+export function planBatchSlice(
+  totalRecords: number,
+  startBatch: number,
+  batchSize = BULK_BATCH_SIZE,
+  batchesPerExecution = BATCHES_PER_EXECUTION,
+): {
+  from: number;
+  to: number;
+  totalBatches: number;
+  endBatch: number;
+  hasMore: boolean;
+} {
+  const totalBatches = Math.ceil(totalRecords / batchSize);
+  const endBatch = Math.min(startBatch + batchesPerExecution, totalBatches);
+  return {
+    from: Math.min(startBatch * batchSize, totalRecords),
+    to: Math.min(endBatch * batchSize, totalRecords),
+    totalBatches,
+    endBatch,
+    hasMore: endBatch < totalBatches,
+  };
+}
+
+/** Numeric Enrollment ID of "ENR-{id}", for a stable order across executions. */
+function enrollmentIdNumber(record: EnrollmentCopRecord): number {
+  const n = Number(String(record[EXT_ID_FIELD]).replace(/^ENR-/, ""));
+  return Number.isFinite(n) ? n : Number.MAX_SAFE_INTEGER;
+}
+
+/** 0-based batch to start from, passed by the previous execution. */
+function readStartBatch(params: unknown): number {
+  const body = (
+    params as { onTrigger?: { results?: { body?: { data?: unknown } } } }
+  )?.onTrigger?.results?.body?.data as Record<string, unknown> | undefined;
+  return typeof body?.startBatch === "number" && body.startBatch > 0
+    ? body.startBatch
+    : 0;
+}
+
+/** Results spreadsheet created by the first execution of this run. */
+function readResultsSheetId(params: unknown): string | undefined {
+  const body = (
+    params as { onTrigger?: { results?: { body?: { data?: unknown } } } }
+  )?.onTrigger?.results?.body?.data as Record<string, unknown> | undefined;
+  return typeof body?.resultsSheetId === "string" && body.resultsSheetId
+    ? body.resultsSheetId
+    : undefined;
+}
+
 // ── Flow ──────────────────────────────────────────────────────────────────────
 
 export const enrollmentsImportAllTime = flow({
@@ -464,9 +535,12 @@ export const enrollmentsImportAllTime = flow({
 
   onTrigger: (_context, payload) => Promise.resolve({ payload }),
 
-  onExecution: async (context, _params) => {
+  onExecution: async (context, params) => {
     const { logger, configVars } = context;
-    logger.info("[Enrollment Import All Time] Starting…");
+    const startBatch = readStartBatch(params);
+    logger.info(
+      `[Enrollment Import All Time] Starting at batch ${startBatch + 1}…`,
+    );
 
     // ── Connections ───────────────────────────────────────────────────────────
     const gdConn = configVars[
@@ -510,7 +584,12 @@ export const enrollmentsImportAllTime = flow({
     );
 
     // ── Map to SF records ─────────────────────────────────────────────────────
-    const sfRecords: EnrollmentCopRecord[] = [];
+    // Mapped quietly first: every execution maps the whole file, so the
+    // "not found in SF" warnings are logged below only for this execution's
+    // batches (each row is warned about once over the whole run).
+    const quiet = { warn: () => undefined };
+    const mappedRows: { row: RawEnrollmentRow; record: EnrollmentCopRecord }[] =
+      [];
     let skippedUnmappable = 0;
 
     for (const row of winners.values()) {
@@ -518,43 +597,54 @@ export const enrollmentsImportAllTime = flow({
         row,
         studentCache,
         coCache,
-        logger,
+        quiet,
       );
       if (!mapped) {
         skippedUnmappable++;
         continue;
       }
-      sfRecords.push(mapped);
+      mappedRows.push({ row, record: mapped });
     }
     winners.clear();
+    // Same order in every execution, so batch N is the same records each time.
+    mappedRows.sort(
+      (a, b) => enrollmentIdNumber(a.record) - enrollmentIdNumber(b.record),
+    );
 
-    if (TEST_MODE && sfRecords.length > TEST_LIMIT) {
-      sfRecords.splice(TEST_LIMIT);
+    if (TEST_MODE && mappedRows.length > TEST_LIMIT) {
+      mappedRows.splice(TEST_LIMIT);
       logger.info(
         `[Enrollment Import All Time] TEST MODE: limited to first ${TEST_LIMIT} records`,
       );
     }
 
     logger.info(
-      `[Enrollment Import All Time] ${sfRecords.length} records ready to upsert ` +
+      `[Enrollment Import All Time] ${mappedRows.length} records ready to upsert ` +
         `(${skippedUnmappable} unmappable)`,
     );
 
-    if (sfRecords.length === 0) {
+    if (mappedRows.length === 0) {
       logger.info("[Enrollment Import All Time] No records to upsert — done.");
       return {
         data: { totalRows, uniqueGroups, sfRecords: 0 },
       };
     }
 
-    // ── Bulk upsert in batches of BULK_BATCH_SIZE ─────────────────────────────
+    // ── This execution's batches ──────────────────────────────────────────────
+    const plan = planBatchSlice(mappedRows.length, startBatch);
+    const slice = mappedRows.slice(plan.from, plan.to);
+    // Re-map this slice with the real logger for its lookup warnings.
+    const sfRecords: EnrollmentCopRecord[] = slice.map(
+      ({ row, record }) =>
+        mapToEnrollmentCopAllTime(row, studentCache, coCache, logger) ?? record,
+    );
     const batches: EnrollmentCopRecord[][] = [];
     for (let i = 0; i < sfRecords.length; i += BULK_BATCH_SIZE) {
       batches.push(sfRecords.slice(i, i + BULK_BATCH_SIZE));
     }
     logger.info(
-      `[Enrollment Import All Time] Submitting ${batches.length} bulk job(s) ` +
-        `(up to ${BULK_BATCH_SIZE} records each)…`,
+      `[Enrollment Import All Time] This execution: batch(es) ${startBatch + 1}–${plan.endBatch} ` +
+        `of ${plan.totalBatches} (records ${plan.from + 1}–${plan.to} of ${mappedRows.length})`,
     );
 
     let totalProcessed = 0;
@@ -562,16 +652,17 @@ export const enrollmentsImportAllTime = flow({
     let successfulCsv = "";
     let failedCsv = "";
 
-    for (let b = 0; b < batches.length; b++) {
+    for (let i = 0; i < batches.length; i++) {
+      const b = startBatch + i;
       logger.info(
-        `[Enrollment Import All Time] Batch ${b + 1}/${batches.length} — ${batches[b].length} records`,
+        `[Enrollment Import All Time] Batch ${b + 1}/${plan.totalBatches} — ${batches[i].length} records`,
       );
       const result = await runBulkJob(
         sfBase,
         sfToken,
         SF_OBJECT,
         EXT_ID_FIELD,
-        batches[b] as unknown as Record<string, unknown>[],
+        batches[i] as unknown as Record<string, unknown>[],
         logger,
         `[Enrollment Import All Time Batch ${b + 1}]`,
       );
@@ -583,10 +674,12 @@ export const enrollmentsImportAllTime = flow({
         failedCsv += (failedCsv ? "\n" : "") + result.failedCsv;
     }
 
-    // ── Results sheet ─────────────────────────────────────────────────────────
+    // ── Results sheet (one per run, appended to by each execution) ────────────
+    let resultsSheetId = readResultsSheetId(params);
     try {
       const sheet = await createPerObjectResultsSheet({
         flowName: "Enrollment Import All Time",
+        spreadsheetId: resultsSheetId,
         objects: [
           {
             objectName: SF_OBJECT,
@@ -597,6 +690,7 @@ export const enrollmentsImportAllTime = flow({
         accessToken: gdToken,
         folderId: failedFolderId,
       });
+      resultsSheetId = sheet.spreadsheetId;
       logger.info(`[Enrollment Import All Time] Results sheet: ${sheet.url}`);
     } catch (err) {
       logger.warn(
@@ -604,9 +698,9 @@ export const enrollmentsImportAllTime = flow({
       );
     }
 
-    // ── Summary ───────────────────────────────────────────────────────────────
+    // ── Summary + next execution ──────────────────────────────────────────────
     logger.info(
-      `[Enrollment Import All Time] Complete —` +
+      `[Enrollment Import All Time] Batch(es) ${startBatch + 1}–${plan.endBatch} of ${plan.totalBatches} done —` +
         `\n  Source rows:      ${totalRows}` +
         `\n  Excluded (New):   ${excludedNew}` +
         `\n  Dedup groups:     ${uniqueGroups}` +
@@ -617,6 +711,24 @@ export const enrollmentsImportAllTime = flow({
         `\n  COP failed:       ${totalFailed}`,
     );
 
+    if (plan.hasMore && !TEST_MODE) {
+      logger.info(
+        `[Enrollment Import All Time] More batches remain — invoking the flow at batch ${plan.endBatch + 1}…`,
+      );
+      await (
+        context as unknown as {
+          invokeFlow(name: string, payload: unknown): Promise<void>;
+        }
+      ).invokeFlow("Enrollment Import All Time", {
+        startBatch: plan.endBatch,
+        resultsSheetId,
+      });
+    } else {
+      logger.info(
+        `[Enrollment Import All Time] All ${plan.totalBatches} batch(es) sent — run complete.`,
+      );
+    }
+
     return {
       data: {
         totalRows,
@@ -626,6 +738,10 @@ export const enrollmentsImportAllTime = flow({
         sfRecords: sfRecords.length,
         processed: totalProcessed,
         failed: totalFailed,
+        startBatch,
+        endBatch: plan.endBatch,
+        totalBatches: plan.totalBatches,
+        hasMore: plan.hasMore,
       },
     };
   },
